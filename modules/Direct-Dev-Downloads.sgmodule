@@ -1,0 +1,12 @@
+#!name=Direct-Dev-Downloads
+#!desc=物理网络本身可直连开发下载源时，让 GitHub / HuggingFace / PyPI / Google Colab 走直连（0 VPN 流量），避免 3x/5x 节点大流量扣费；离开直连网络后关闭此模块即可。
+
+[Rule]
+DOMAIN-SUFFIX,colab.research.google.com,DIRECT
+DOMAIN-SUFFIX,colab.googleapis.com,DIRECT
+DOMAIN-SUFFIX,github.com,DIRECT
+DOMAIN-SUFFIX,githubusercontent.com,DIRECT
+DOMAIN-SUFFIX,huggingface.co,DIRECT
+DOMAIN-SUFFIX,hf.co,DIRECT
+DOMAIN-SUFFIX,pypi.org,DIRECT
+DOMAIN-SUFFIX,pythonhosted.org,DIRECT

@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""
+direct-run: Run any CLI command over macOS's physical network interface (e.g. en0)
+bypassing VPN TUN interfaces (utun* from Shadowrocket / Clash / Surge / Mihomo)
+and Fake-IP DNS (198.18.0.0/15), while leaving other apps (AI clients, browsers)
+on the VPN completely untouched.
+
+How it works:
+  1. Auto-detects the active physical IPv4 interface (Wi-Fi / Ethernet, e.g. en0)
+     and its real DHCP DNS server (falling back to public DNS over that interface).
+  2. Starts a temporary localhost HTTP CONNECT + HTTP + SOCKS5 bridge on 127.0.0.1:<ephemeral>.
+  3. Binds every DNS query and outbound TCP socket to the physical interface via
+     macOS IP_BOUND_IF (setsockopt IPPROTO_IP, 25), so XNU routes traffic directly
+     out the physical NIC and NEVER touches utun* (0 bytes VPN traffic).
+  4. Executes the target command with HTTP_PROXY/HTTPS_PROXY/ALL_PROXY pointed at
+     the temporary bridge, keeping stdout untouched (safe for ssh ProxyCommand).
+  5. Fail-closed: if the physical network cannot reach the host, it fails loudly
+     instead of silently falling back to your paid VPN.
+
+Usage:
+  direct-run curl -L -o file.bin https://...
+  direct-run git clone https://github.com/...
+  direct-run pip install torch
+  direct-run uv pip install ...
+  direct-run hf download ...
+  direct-run --stats curl -L -o /dev/null https://...
+  direct-run --check github.com huggingface.co pypi.org colab.research.google.com
+"""
+
+import asyncio
+import ipaddress
+import os
+import platform
+import random
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+__version__ = "1.0.0"
+
+IP_BOUND_IF = 25  # macOS <netinet/in.h>: #define IP_BOUND_IF 25
+CHUNK_SIZE = 262144  # 256 KiB for high-throughput streaming
+FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+DEFAULT_FALLBACK_DNS = ("223.5.5.5", "119.29.29.29", "8.8.8.8", "1.1.1.1")
+DEFAULT_CHECK_HOSTS = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "huggingface.co",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "colab.research.google.com",
+]
+
+
+def _default_route_ifaces() -> List[str]:
+    """Return physical en* interfaces that have an IPv4 default route (in routing table order)."""
+    ifaces: List[str] = []
+    try:
+        out = subprocess.check_output(
+            ["netstat", "-rn", "-f", "inet"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == "default":
+                iface = parts[3]
+                if re.match(r"^en\d+$", iface) and iface not in ifaces:
+                    ifaces.append(iface)
+    except Exception:
+        pass
+    return ifaces
+
+
+def _detect_physical_iface(preferred: Optional[str] = None) -> Tuple[str, int, List[str]]:
+    """Return (iface_name, if_index, dns_servers) for an active physical IPv4 interface."""
+    candidates: List[str] = []
+    if preferred:
+        candidates.append(preferred)
+    else:
+        # Prefer en* interfaces with an explicit IPv4 default route (handles Ethernet + Wi-Fi cleanly)
+        candidates.extend(_default_route_ifaces())
+        try:
+            out = subprocess.check_output(["ifconfig", "-l"], text=True, timeout=3).strip()
+            for name in out.split():
+                if re.match(r"^en\d+$", name) and name not in candidates:
+                    candidates.append(name)
+        except Exception:
+            for fb_if in ("en0", "en1", "en2"):
+                if fb_if not in candidates:
+                    candidates.append(fb_if)
+
+    for iface in candidates:
+        try:
+            info = subprocess.check_output(
+                ["ifconfig", iface], text=True, stderr=subprocess.DEVNULL, timeout=3
+            )
+        except Exception:
+            continue
+        if "status: active" not in info:
+            continue
+        m_ip = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", info)
+        if not m_ip:
+            continue
+        ip_str = m_ip.group(1)
+        if ip_str.startswith("169.254.") or ip_str.startswith("127."):
+            continue
+
+        if_idx = socket.if_nametoindex(iface)
+        dns_list: List[str] = []
+        env_dns = os.environ.get("DIRECT_DNS", "").strip()
+        if env_dns:
+            for tok in env_dns.split(","):
+                tok = tok.strip()
+                if re.match(r"^\d+\.\d+\.\d+\.\d+$", tok) and tok not in dns_list:
+                    dns_list.append(tok)
+        try:
+            pkt = subprocess.check_output(
+                ["ipconfig", "getpacket", iface], text=True, stderr=subprocess.DEVNULL, timeout=3
+            )
+            m_dns = re.search(r"domain_name_server[^:]*:\s*\{([^}]+)\}", pkt)
+            if m_dns:
+                for tok in m_dns.group(1).split(","):
+                    tok = tok.strip()
+                    if re.match(r"^\d+\.\d+\.\d+\.\d+$", tok) and tok not in dns_list:
+                        dns_list.append(tok)
+        except Exception:
+            pass
+        for fb in DEFAULT_FALLBACK_DNS:
+            if fb not in dns_list:
+                dns_list.append(fb)
+        return iface, if_idx, dns_list
+
+    raise RuntimeError(
+        "direct-run: No active physical IPv4 interface (en*) found. "
+        "Set DIRECT_IFACE=<iface> or pass --iface <iface> if using a custom interface."
+    )
+
+
+def _bind_sock_to_iface(sock: socket.socket, if_idx: int) -> None:
+    sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, struct.pack("I", if_idx))
+
+
+def _encode_dns_name(host: str) -> bytes:
+    parts = host.rstrip(".").encode("idna").split(b".")
+    out = bytearray()
+    for p in parts:
+        if not p or len(p) > 63:
+            raise ValueError(f"Invalid DNS label in {host!r}")
+        out.append(len(p))
+        out.extend(p)
+    out.append(0)
+    return bytes(out)
+
+
+def _skip_dns_name(data: bytes, offset: int) -> int:
+    n = len(data)
+    while offset < n:
+        length = data[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + length
+    raise ValueError("Truncated DNS name")
+
+
+def _parse_dns_a_records(data: bytes, expected_txid: int) -> Tuple[List[str], int, bool]:
+    """Parse IPv4 A records from a DNS reply, rejecting Fake-IP (198.18.0.0/15)."""
+    if len(data) < 12:
+        raise ValueError("DNS response too short")
+    txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
+    if txid != expected_txid:
+        raise ValueError("DNS txid mismatch")
+    truncated = bool(flags & 0x0200)
+    rcode = flags & 0x000F
+    if rcode != 0:
+        return [], 30, truncated
+
+    off = 12
+    for _ in range(qdcount):
+        off = _skip_dns_name(data, off)
+        off += 4
+
+    ips: List[str] = []
+    min_ttl = 300
+    for _ in range(ancount):
+        if off >= len(data):
+            break
+        off = _skip_dns_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, rclass, ttl, rdlen = struct.unpack("!HHIH", data[off : off + 10])
+        off += 10
+        rdata = data[off : off + rdlen]
+        off += rdlen
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            ip_str = socket.inet_ntoa(rdata)
+            try:
+                if ipaddress.IPv4Address(ip_str) in FAKE_IP_NET:
+                    continue
+            except Exception:
+                continue
+            if ip_str not in ips:
+                ips.append(ip_str)
+            if ttl > 0:
+                min_ttl = min(min_ttl, ttl)
+    return ips, max(30, min(min_ttl, 600)), truncated
+
+
+class DirectDNSResolver:
+    """Resolve IPv4 addresses strictly via physical interface using IP_BOUND_IF."""
+
+    def __init__(self, if_idx: int, dns_servers: List[str]):
+        self.if_idx = if_idx
+        self.dns_servers = dns_servers
+        self._cache: Dict[str, Tuple[List[str], float]] = {}
+        self._lock = threading.Lock()
+
+    def _query_udp(
+        self, server: str, query: bytes, txid: int, timeout: float = 2.5
+    ) -> Tuple[List[str], int, bool]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            _bind_sock_to_iface(sock, self.if_idx)
+            sock.settimeout(timeout)
+            sock.sendto(query, (server, 53))
+            resp, _ = sock.recvfrom(4096)
+            return _parse_dns_a_records(resp, txid)
+        finally:
+            sock.close()
+
+    def _query_tcp(
+        self, server: str, query: bytes, txid: int, timeout: float = 3.0
+    ) -> Tuple[List[str], int]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            _bind_sock_to_iface(sock, self.if_idx)
+            sock.settimeout(timeout)
+            sock.connect((server, 53))
+            sock.sendall(struct.pack("!H", len(query)) + query)
+            hdr = b""
+            while len(hdr) < 2:
+                chunk = sock.recv(2 - len(hdr))
+                if not chunk:
+                    raise EOFError("DNS TCP EOF")
+                hdr += chunk
+            msglen = struct.unpack("!H", hdr)[0]
+            body = bytearray()
+            while len(body) < msglen:
+                chunk = sock.recv(msglen - len(body))
+                if not chunk:
+                    raise EOFError("DNS TCP body EOF")
+                body.extend(chunk)
+            ips, ttl, _ = _parse_dns_a_records(bytes(body), txid)
+            return ips, ttl
+        finally:
+            sock.close()
+
+    def resolve_sync(self, host: str) -> List[str]:
+        host_clean = host.strip().lower().rstrip(".")
+        try:
+            addr = ipaddress.IPv4Address(host_clean)
+            if addr in FAKE_IP_NET:
+                raise RuntimeError(f"Refusing Fake-IP destination {host_clean}")
+            return [host_clean]
+        except ipaddress.AddressValueError:
+            pass
+
+        if host_clean in ("localhost", "localhost.localdomain"):
+            return ["127.0.0.1"]
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(host_clean)
+            if cached and cached[1] > now:
+                return list(cached[0])
+
+        txid = random.randint(1, 65535)
+        query = (
+            struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+            + _encode_dns_name(host_clean)
+            + struct.pack("!HH", 1, 1)
+        )
+
+        last_err: Optional[Exception] = None
+        for srv in self.dns_servers:
+            try:
+                ips, ttl, truncated = self._query_udp(srv, query, txid)
+                if truncated and not ips:
+                    ips, ttl = self._query_tcp(srv, query, txid)
+                if ips:
+                    with self._lock:
+                        self._cache[host_clean] = (ips, time.monotonic() + ttl)
+                    return ips
+            except Exception as e:
+                last_err = e
+                continue
+
+        raise OSError(f"direct-run DNS failed for {host!r} via {self.dns_servers}: {last_err}")
+
+    async def resolve(self, host: str) -> List[str]:
+        return await asyncio.to_thread(self.resolve_sync, host)
+
+
+class DirectBridgeServer:
+    """Ephemeral localhost HTTP CONNECT / HTTP / SOCKS5 proxy bound outbound to IP_BOUND_IF."""
+
+    def __init__(self, iface: str, if_idx: int, dns_servers: List[str], verbose: bool = False):
+        self.iface = iface
+        self.if_idx = if_idx
+        self.resolver = DirectDNSResolver(if_idx, dns_servers)
+        self.verbose = verbose
+        self.bytes_in = 0
+        self.bytes_out = 0
+        self.server: Optional[asyncio.base_events.Server] = None
+        self.port: int = 0
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            sys.stderr.write(f"[direct-run:{self.iface}] {msg}\n")
+            sys.stderr.flush()
+
+    async def _open_direct_connection(self, host: str, port: int, timeout: float = 12.0):
+        ips = await self.resolver.resolve(host)
+        last_err: Optional[Exception] = None
+        for ip in ips[:4]:
+            is_loopback = ip.startswith("127.")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if not is_loopback:
+                    _bind_sock_to_iface(sock, self.if_idx)
+                sock.setblocking(False)
+                loop = asyncio.get_running_loop()
+                await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), timeout=timeout)
+                reader, writer = await asyncio.open_connection(sock=sock)
+                self._log(f"DIRECT {host}:{port} -> {ip}:{port} via {self.iface}")
+                return reader, writer
+            except Exception as e:
+                last_err = e
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                continue
+        raise OSError(
+            f"direct-run connect failed for {host}:{port} via {self.iface} ({ips}): {last_err}"
+        )
+
+    async def _pipe(
+        self, src: asyncio.StreamReader, dst: asyncio.StreamWriter, is_download: bool
+    ) -> None:
+        try:
+            while True:
+                data = await src.read(CHUNK_SIZE)
+                if not data:
+                    break
+                dst.write(data)
+                await dst.drain()
+                if is_download:
+                    self.bytes_in += len(data)
+                else:
+                    self.bytes_out += len(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                if dst.can_write_eof():
+                    dst.write_eof()
+            except Exception:
+                pass
+
+    async def _relay_both(self, c_reader, c_writer, u_reader, u_writer) -> None:
+        t1 = asyncio.create_task(self._pipe(c_reader, u_writer, is_download=False))
+        t2 = asyncio.create_task(self._pipe(u_reader, c_writer, is_download=True))
+        try:
+            await asyncio.gather(t1, t2)
+        finally:
+            for w in (u_writer, c_writer):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
+    async def _handle_socks5(
+        self, first: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nmethods_b = await reader.readexactly(1)
+        await reader.readexactly(nmethods_b[0])
+        writer.write(b"\x05\x00")
+        await writer.drain()
+
+        req_hdr = await reader.readexactly(4)
+        ver, cmd, _, atyp = req_hdr
+        if ver != 5 or cmd != 1:
+            writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+        if atyp == 1:
+            host = socket.inet_ntoa(await reader.readexactly(4))
+        elif atyp == 3:
+            hlen = (await reader.readexactly(1))[0]
+            host = (await reader.readexactly(hlen)).decode("utf-8", errors="ignore")
+        else:
+            writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+        port = struct.unpack("!H", await reader.readexactly(2))[0]
+
+        try:
+            u_reader, u_writer = await self._open_direct_connection(host, port)
+        except Exception as e:
+            sys.stderr.write(f"[direct-run] WARN: direct {self.iface} failed for {host}:{port}: {e}\n")
+            writer.write(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+            return
+
+        writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        await writer.drain()
+        await self._relay_both(reader, writer, u_reader, u_writer)
+
+    async def _handle_http(
+        self, first: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        buf = bytearray(first)
+        while b"\r\n\r\n" not in buf:
+            chunk = await reader.read(8192)
+            if not chunk:
+                return
+            buf.extend(chunk)
+            if len(buf) > 131072:
+                return
+
+        sep = buf.index(b"\r\n\r\n")
+        head_bytes = bytes(buf[:sep])
+        extra = bytes(buf[sep + 4 :])
+
+        lines = head_bytes.split(b"\r\n")
+        req_line = lines[0].decode("latin-1")
+        parts = req_line.split(" ", 2)
+        if len(parts) != 3:
+            return
+        method, target, version = parts
+
+        if method.upper() == "CONNECT":
+            if ":" in target:
+                host, port_s = target.rsplit(":", 1)
+                port = int(port_s)
+            else:
+                host, port = target, 443
+            host = host.strip("[]")
+            try:
+                u_reader, u_writer = await self._open_direct_connection(host, port)
+            except Exception as e:
+                sys.stderr.write(f"[direct-run] WARN: direct {self.iface} failed for {host}:{port}: {e}\n")
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            if extra:
+                u_writer.write(extra)
+                await u_writer.drain()
+                self.bytes_out += len(extra)
+            await self._relay_both(reader, writer, u_reader, u_writer)
+        else:
+            parsed = urlsplit(target)
+            host = parsed.hostname or ""
+            port = parsed.port or 80
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            if not host:
+                for hline in lines[1:]:
+                    if hline.lower().startswith(b"host:"):
+                        hval = hline.split(b":", 1)[1].strip().decode("latin-1")
+                        if ":" in hval:
+                            host, port_s = hval.rsplit(":", 1)
+                            port = int(port_s)
+                        else:
+                            host = hval
+                        break
+            try:
+                u_reader, u_writer = await self._open_direct_connection(host, port)
+            except Exception as e:
+                sys.stderr.write(f"[direct-run] WARN: direct {self.iface} failed for {host}:{port}: {e}\n")
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+
+            new_headers = [f"{method} {path} {version}".encode("latin-1")]
+            for hline in lines[1:]:
+                low = hline.lower()
+                if low.startswith(b"proxy-connection:") or low.startswith(b"proxy-authorization:"):
+                    continue
+                new_headers.append(hline)
+            fwd = b"\r\n".join(new_headers) + b"\r\n\r\n" + extra
+            u_writer.write(fwd)
+            await u_writer.drain()
+            self.bytes_out += len(fwd)
+            await self._relay_both(reader, writer, u_reader, u_writer)
+
+    async def handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            first = await asyncio.wait_for(reader.read(1), timeout=15.0)
+            if not first:
+                return
+            if first == b"\x05":
+                await self._handle_socks5(first, reader, writer)
+            else:
+                await self._handle_http(first, reader, writer)
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def start(self) -> int:
+        self.server = await asyncio.start_server(self.handle_client, "127.0.0.1", 0, backlog=256)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self.port
+
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            try:
+                await self.server.wait_closed()
+            except Exception:
+                pass
+
+
+def _run_check(iface: str, if_idx: int, dns_servers: List[str], hosts: List[str]) -> int:
+    resolver = DirectDNSResolver(if_idx, dns_servers)
+    sys.stderr.write(f"[direct-run] iface={iface} (idx={if_idx}) dns={dns_servers}\n")
+    ok_all = True
+    for h in hosts:
+        t0 = time.monotonic()
+        try:
+            ips = resolver.resolve_sync(h)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                _bind_sock_to_iface(sock, if_idx)
+                sock.settimeout(5.0)
+                sock.connect((ips[0], 443))
+                dt = (time.monotonic() - t0) * 1000
+                print(f"OK   {h:40s} -> {ips[0]:15s}:443 ({dt:.0f} ms, via {iface})")
+            finally:
+                sock.close()
+        except Exception as e:
+            ok_all = False
+            print(f"FAIL {h:40s} -> {e}")
+    return 0 if ok_all else 1
+
+
+def main() -> int:
+    if platform.system() != "Darwin":
+        sys.stderr.write(
+            f"[direct-run] Error: IP_BOUND_IF physical-interface binding is macOS-only "
+            f"(detected: {platform.system()}).\n"
+        )
+        return 1
+
+    args = sys.argv[1:]
+    preferred_iface = os.environ.get("DIRECT_IFACE") or None
+    verbose = os.environ.get("DIRECT_RUN_VERBOSE") == "1"
+    show_stats = os.environ.get("DIRECT_RUN_STATS") == "1"
+    check_mode = False
+
+    while args and args[0].startswith("-"):
+        flag = args[0]
+        if flag == "--":
+            args = args[1:]
+            break
+        elif flag in ("-i", "--iface"):
+            if len(args) < 2:
+                sys.stderr.write("[direct-run] --iface requires an argument (e.g. en0)\n")
+                return 2
+            preferred_iface = args[1]
+            args = args[2:]
+        elif flag == "--dns":
+            if len(args) < 2:
+                sys.stderr.write("[direct-run] --dns requires an IP address\n")
+                return 2
+            os.environ["DIRECT_DNS"] = args[1]
+            args = args[2:]
+        elif flag in ("-v", "--verbose"):
+            verbose = True
+            args = args[1:]
+        elif flag == "--stats":
+            show_stats = True
+            args = args[1:]
+        elif flag == "--check":
+            check_mode = True
+            args = args[1:]
+            break
+        elif flag in ("-V", "--version"):
+            print(f"direct-run {__version__}")
+            return 0
+        elif flag in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            break
+
+    try:
+        iface, if_idx, dns_servers = _detect_physical_iface(preferred_iface)
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    if check_mode:
+        hosts = args or list(DEFAULT_CHECK_HOSTS)
+        return _run_check(iface, if_idx, dns_servers, hosts)
+
+    if not args:
+        sys.stderr.write(
+            "Usage: direct-run [--iface en0] [--dns 223.5.5.5] [--verbose] [--stats] <command> [args...]\n"
+            "       direct-run --check [host1 host2 ...]\n"
+        )
+        return 2
+
+    # If already nested inside an active direct-run bridge on the same interface, reuse it cleanly.
+    active = os.environ.get("DIRECT_RUN_ACTIVE", "")
+    if (
+        active
+        and active.startswith(f"{iface}:")
+        and os.environ.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:")
+    ):
+        try:
+            os.execvp(args[0], args)
+        except FileNotFoundError:
+            sys.stderr.write(f"[direct-run] command not found: {args[0]}\n")
+            return 127
+
+    ready_evt = threading.Event()
+    bridge_holder: Dict[str, object] = {}
+
+    def _bridge_thread():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        bridge = DirectBridgeServer(iface, if_idx, dns_servers, verbose=verbose)
+        try:
+            port = loop.run_until_complete(bridge.start())
+            bridge_holder["loop"] = loop
+            bridge_holder["bridge"] = bridge
+            bridge_holder["port"] = port
+            ready_evt.set()
+            loop.run_forever()
+        except Exception as e:
+            bridge_holder["error"] = e
+            ready_evt.set()
+        finally:
+            try:
+                loop.run_until_complete(bridge.stop())
+            except Exception:
+                pass
+            loop.close()
+
+    t = threading.Thread(target=_bridge_thread, daemon=True)
+    t.start()
+    ready_evt.wait(timeout=5.0)
+    if "error" in bridge_holder or "port" not in bridge_holder:
+        sys.stderr.write(f"[direct-run] Failed to start direct bridge: {bridge_holder.get('error')}\n")
+        return 1
+
+    port = int(bridge_holder["port"])
+    proxy_url = f"http://127.0.0.1:{port}"
+    no_proxy = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,*.local"
+
+    env = os.environ.copy()
+    env["HTTP_PROXY"] = proxy_url
+    env["HTTPS_PROXY"] = proxy_url
+    env["http_proxy"] = proxy_url
+    env["https_proxy"] = proxy_url
+    env["ALL_PROXY"] = proxy_url
+    env["all_proxy"] = proxy_url
+    env["NO_PROXY"] = no_proxy
+    env["no_proxy"] = no_proxy
+    env["DIRECT_RUN_ACTIVE"] = f"{iface}:{port}"
+
+    try:
+        proc = subprocess.Popen(args, env=env)
+    except FileNotFoundError:
+        sys.stderr.write(f"[direct-run] command not found: {args[0]}\n")
+        loop_obj: asyncio.AbstractEventLoop = bridge_holder["loop"]  # type: ignore
+        loop_obj.call_soon_threadsafe(loop_obj.stop)
+        t.join(timeout=1.0)
+        return 127
+
+    def _forward_sig(signum, _frame):
+        try:
+            proc.send_signal(signum)
+        except Exception:
+            pass
+
+    signal.signal(signal.SIGINT, _forward_sig)
+    signal.signal(signal.SIGTERM, _forward_sig)
+
+    rc = proc.wait()
+
+    bridge: DirectBridgeServer = bridge_holder["bridge"]  # type: ignore
+    loop_obj = bridge_holder["loop"]  # type: ignore
+    loop_obj.call_soon_threadsafe(loop_obj.stop)
+    t.join(timeout=1.0)
+
+    if show_stats or verbose:
+        sys.stderr.write(
+            f"[direct-run:{iface}] done rc={rc} | direct_down={bridge.bytes_in/1e6:.2f} MB "
+            f"| direct_up={bridge.bytes_out/1e6:.2f} MB (0 bytes via VPN)\n"
+        )
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

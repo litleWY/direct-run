@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Direct-egress wrapper for google-colab-cli (macOS):
+# Routes Colab uploads/downloads/SSH/exec over physical NIC via `direct-run` (0 VPN bytes).
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+DIRECT_RUN="${DIRECT_RUN_BIN:-$SELF_DIR/direct-run}"
+if [ ! -x "$DIRECT_RUN" ]; then
+  DIRECT_RUN="$(command -v direct-run || true)"
+fi
+
+COLAB_BIN="${COLAB_BIN:-$(command -v colab || true)}"
+if [ -z "$COLAB_BIN" ] && [ -x "$HOME/.venvs/colab-cli/bin/colab" ]; then
+  COLAB_BIN="$HOME/.venvs/colab-cli/bin/colab"
+fi
+if [ -z "$COLAB_BIN" ] || [ ! -x "$COLAB_BIN" ]; then
+  echo "[colab-direct] 'colab' CLI not found in PATH or ~/.venvs/colab-cli/bin/colab." >&2
+  exit 127
+fi
+
+if [ -n "$DIRECT_RUN" ] && [ -x "$DIRECT_RUN" ]; then
+  exec "$DIRECT_RUN" "$COLAB_BIN" ${1+"$@"}
+fi
+
+echo "[colab-direct] WARN: direct-run not found; using default system routing." >&2
+exec "$COLAB_BIN" ${1+"$@"}

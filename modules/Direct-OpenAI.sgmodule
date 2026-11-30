@@ -1,0 +1,9 @@
+#!name=Direct-OpenAI
+#!desc=物理网络本身可直连 OpenAI 时（如校园网/海外网络），让桌面端 ChatGPT/Codex App 与浏览器 ChatGPT 走直连（0 VPN 流量），不影响 Gemini / Claude 走代理；离开直连网络后在 Shadowrocket / Surge 模块中关闭开关即可。
+
+[Rule]
+DOMAIN-SUFFIX,openai.com,DIRECT
+DOMAIN-SUFFIX,chatgpt.com,DIRECT
+DOMAIN-SUFFIX,oaistatic.com,DIRECT
+DOMAIN-SUFFIX,oaiusercontent.com,DIRECT
+DOMAIN-SUFFIX,openaiapi-site.azureedge.net,DIRECT

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Generic direct-egress wrapper for Codex CLI (macOS):
+# - Routes Codex CLI over the physical network interface via `direct-run` (0 VPN bytes),
+#   without affecting other apps (Gemini / Claude / browsers) using your VPN.
+# - Auto-locates the real `codex` binary in PATH (skipping this wrapper's directory).
+# - Environment toggles:
+#     CODEX_USE_VPN=1    Bypass direct-run and use normal system/VPN routing (e.g. off-campus).
+#     CODEX_SLIM_EXEC=1  For `codex exec`, auto-append `--disable` flags to prevent ~24 MB
+#                        remote plugin/apps catalog downloads on every cold invocation.
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+find_real_codex() {
+  if [ -n "${REAL_CODEX:-}" ] && [ -x "${REAL_CODEX}" ]; then
+    printf '%s\n' "$REAL_CODEX"
+    return 0
+  fi
+  local old_ifs="$IFS"
+  IFS=":"
+  for dir in $PATH; do
+    [ -z "$dir" ] && continue
+    local resolved
+    resolved="$(cd "$dir" 2>/dev/null && pwd || true)"
+    [ "$resolved" = "$SELF_DIR" ] && continue
+    if [ -x "$dir/codex" ]; then
+      IFS="$old_ifs"
+      printf '%s\n' "$dir/codex"
+      return 0
+    fi
+  done
+  IFS="$old_ifs"
+  for fallback in /opt/homebrew/bin/codex /usr/local/bin/codex; do
+    if [ -x "$fallback" ]; then
+      printf '%s\n' "$fallback"
+      return 0
+    fi
+  done
+  return 1
+}
+
+REAL_BIN="$(find_real_codex || true)"
+if [ -z "$REAL_BIN" ]; then
+  echo "[codex-wrapper] Real codex binary not found in PATH." >&2
+  exit 127
+fi
+
+case "${1:-}" in
+  --version|-V|--help|-h)
+    exec "$REAL_BIN" ${1+"$@"}
+    ;;
+esac
+
+ARGS=()
+if [ "${CODEX_SLIM_EXEC:-0}" = "1" ] && [ "${1:-}" = "exec" ]; then
+  ARGS=(
+    exec
+    --disable apps
+    --disable plugins
+    --disable remote_plugin
+    --disable plugin_discovery_prefetch
+    --disable plugin_sharing
+    --disable skill_search
+    --disable tool_suggest
+    --disable in_app_updates
+    --disable daemon_auto_start
+  )
+  if [ "$#" -ge 2 ]; then
+    ARGS+=("${@:2}")
+  fi
+elif [ "$#" -gt 0 ]; then
+  ARGS=("$@")
+fi
+
+if [ "${CODEX_USE_VPN:-0}" = "1" ] || [ -n "${DIRECT_RUN_ACTIVE:-}" ]; then
+  exec "$REAL_BIN" ${ARGS[@]+"${ARGS[@]}"}
+fi
+
+DIRECT_RUN="${DIRECT_RUN_BIN:-$SELF_DIR/direct-run}"
+if [ ! -x "$DIRECT_RUN" ]; then
+  DIRECT_RUN="$(command -v direct-run || true)"
+fi
+
+if [ -n "$DIRECT_RUN" ] && [ -x "$DIRECT_RUN" ]; then
+  exec "$DIRECT_RUN" "$REAL_BIN" ${ARGS[@]+"${ARGS[@]}"}
+fi
+
+echo "[codex-wrapper] WARN: direct-run not found; using default system routing." >&2
+exec "$REAL_BIN" ${ARGS[@]+"${ARGS[@]}"}
